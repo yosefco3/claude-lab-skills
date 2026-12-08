@@ -1,0 +1,11 @@
+{
+  "permissions": {
+    "deny": [
+      "Read(./.env)", "Read(./.env.*)", "Read(**/.env)", "Read(**/.env.*)",
+      "Read(**/*.pem)", "Read(**/*.key)", "Read(~/.ssh/**)", "Read(~/.config/**)",
+      "Read(~/.aws/**)", "Read(~/.claude/**)",
+      "Edit(./.env)", "Edit(./.env.*)", "Edit(**/.env)", "Edit(**/.env.*)",
+      "Edit(./.git/**)", "Edit(./features-prompts/**)", "Edit(./private/**)"
+    ]
+  }
+}

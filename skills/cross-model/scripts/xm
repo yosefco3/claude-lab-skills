@@ -1,0 +1,340 @@
+#!/usr/bin/env bash
+# xm: cross-model runner. Claude Code CLI pointed at any Anthropic-compatible
+# endpoint (cloud provider, local Ollama) or at the user's own Claude login,
+# selected by a profile file.
+#
+#   xm list
+#   xm ping <profile>
+#   xm run  <profile> [claude-cli args...]
+#   xm init <name> [--base-url URL] [--model ID] [--family F]
+#
+# Profiles: ~/.config/cross-model/profiles/<name>.env   (mode 600, plain shell)
+# State:    ~/.config/cross-model/state/<name>/          (CLAUDE_CONFIG_DIR for
+#           profiles that set ANTHROPIC_BASE_URL; never the real Claude login)
+set -euo pipefail
+
+XM_HOME="${XM_HOME:-$HOME/.config/cross-model}"
+PROFILES_DIR="$XM_HOME/profiles"
+STATE_DIR="$XM_HOME/state"
+
+die() { echo "xm: $1" >&2; exit "${2:-1}"; }
+
+usage() {
+  cat <<'EOF'
+xm: cross-model runner (Claude Code CLI against any Anthropic-compatible endpoint)
+
+Usage:
+  xm list                       one line per profile: model, endpoint, family, key set/unset
+  xm ping <profile>             one tiny non-interactive call; proves endpoint, key and model
+                                (timeout: XM_PING_TIMEOUT seconds, default 180)
+  xm run <profile> [args...]    exec the Claude CLI as that profile: --model "$XM_MODEL" "$@"
+  xm init <name> [--base-url URL] [--model ID] [--family F]
+                                create a profile with an empty key line; refuses to overwrite.
+                                Keys are never accepted as arguments: paste yours into the file.
+
+Profiles: ~/.config/cross-model/profiles/<name>.env
+  XM_MODEL (required)   ANTHROPIC_BASE_URL   ANTHROPIC_AUTH_TOKEN
+  XM_FAMILY             XM_DEFAULT=1          XM_NOTE
+A profile without ANTHROPIC_BASE_URL uses your own Claude login (no isolation).
+A profile with one runs in its own config dir (~/.config/cross-model/state/<name>/).
+Env: XM_CLI overrides the CLI binary; XM_HOME overrides ~/.config/cross-model.
+EOF
+}
+
+resolve_cli() {
+  if [ -n "${XM_CLI:-}" ] && [ -x "$XM_CLI" ]; then echo "$XM_CLI"; return; fi
+  local c
+  c=$(ls -1d "$HOME"/.vscode/extensions/anthropic.claude-code-*/resources/native-binary/claude 2>/dev/null | sort -V | tail -1)
+  if [ -n "$c" ] && [ -x "$c" ]; then echo "$c"; return; fi
+  c=$(ls -1d "$HOME"/.config/Claude/claude-code/*/claude 2>/dev/null | sort -V | tail -1)
+  if [ -n "$c" ] && [ -x "$c" ]; then echo "$c"; return; fi
+  if command -v claude >/dev/null 2>&1; then command -v claude; return; fi
+  echo "xm: no claude CLI binary found" >&2; exit 127
+}
+
+valid_name() { [[ "$1" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; }
+
+profile_path() {
+  local name="${1:-}"
+  [ -n "$name" ] || die "profile name required (see: xm list)" 2
+  valid_name "$name" || die "invalid profile name '$name' (letters, digits, . _ - only)" 2
+  echo "$PROFILES_DIR/$name.env"
+}
+
+# Source a profile into the CURRENT shell (call it in a subshell, or right before
+# exec). Sets XM_MODEL XM_FAMILY XM_DEFAULT XM_NOTE and P_URL / P_TOKEN (the
+# profile's own ANTHROPIC_BASE_URL / ANTHROPIC_AUTH_TOKEN, empty when unset).
+# Ambient XM_* vars are cleared first; the caller's ANTHROPIC_* environment is not
+# modified here (the local shadows below are restored on return).
+load_profile() {
+  local name="$1" file
+  local ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN
+  file=$(profile_path "$name")
+  [ -f "$file" ] || die "no such profile '$name' (see: xm list; create with: xm init $name)"
+  unset XM_MODEL XM_FAMILY XM_DEFAULT XM_NOTE XM_EXTRA_ENV ANTHROPIC_BASE_URL ANTHROPIC_AUTH_TOKEN
+  # shellcheck disable=SC1090
+  source "$file"
+  XM_EXTRA_ENV="${XM_EXTRA_ENV:-}"
+  XM_MODEL="${XM_MODEL:-}"
+  XM_FAMILY="${XM_FAMILY:-}"
+  XM_DEFAULT="${XM_DEFAULT:-}"
+  XM_NOTE="${XM_NOTE:-}"
+  P_URL="${ANTHROPIC_BASE_URL:-}"
+  P_TOKEN="${ANTHROPIC_AUTH_TOKEN:-}"
+}
+
+require_model() {
+  [ -n "${XM_MODEL:-}" ] || die "XM_MODEL is empty in profile '$1' (edit $(profile_path "$1"))"
+}
+
+warn_if_open_perms() {
+  local f mode
+  f=$(profile_path "$1")
+  mode=$(stat -c %a "$f" 2>/dev/null || stat -f %Lp "$f" 2>/dev/null || echo 600)
+  if [ "$mode" != "600" ] && [ "$mode" != "400" ]; then
+    echo "xm: warning: $f has mode $mode, expected 600 (run: chmod 600 \"$f\")" >&2
+  fi
+}
+
+# Export what the CLI needs. Call after load_profile.
+apply_env() {
+  local name="$1"
+  if [ -n "$P_URL" ]; then
+    # Isolated endpoint profile. Your Anthropic credentials must never reach a
+    # third-party endpoint, so drop them before exporting the profile's own.
+    unset ANTHROPIC_API_KEY CLAUDE_CODE_OAUTH_TOKEN ANTHROPIC_AUTH_TOKEN
+    export ANTHROPIC_BASE_URL="$P_URL"
+    if [ -n "$P_TOKEN" ]; then export ANTHROPIC_AUTH_TOKEN="$P_TOKEN"; fi
+    mkdir -p "$STATE_DIR/$name"
+    chmod 700 "$XM_HOME" "$STATE_DIR" "$STATE_DIR/$name" 2>/dev/null || true
+    export CLAUDE_CONFIG_DIR="$STATE_DIR/$name"
+    # No telemetry/update traffic to Anthropic from an isolated profile, and the
+    # CLI's internal small-model calls go to this profile's model, not a Claude id.
+    export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC="${CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC:-1}"
+    export ANTHROPIC_DEFAULT_HAIKU_MODEL="${ANTHROPIC_DEFAULT_HAIKU_MODEL:-$XM_MODEL}"
+    export ANTHROPIC_DEFAULT_SONNET_MODEL="${ANTHROPIC_DEFAULT_SONNET_MODEL:-$XM_MODEL}"
+    export ANTHROPIC_DEFAULT_OPUS_MODEL="${ANTHROPIC_DEFAULT_OPUS_MODEL:-$XM_MODEL}"
+  else
+    # Own Claude login: leave the environment and config dir alone.
+    if [ -n "$P_TOKEN" ]; then export ANTHROPIC_AUTH_TOKEN="$P_TOKEN"; fi
+  fi
+  # Per-profile CLI knobs, e.g. XM_EXTRA_ENV="CLAUDE_CODE_EFFORT_LEVEL=low CLAUDE_CODE_MAX_OUTPUT_TOKENS=64000".
+  # Only CLAUDE_CODE_* / MAX_THINKING_TOKENS names are accepted; never credentials.
+  local kv
+  for kv in $XM_EXTRA_ENV; do
+    case "$kv" in
+      CLAUDE_CODE_[A-Z0-9_]*=*|MAX_THINKING_TOKENS=*) export "${kv?}" ;;
+      *) echo "xm: ignoring XM_EXTRA_ENV entry '${kv%%=*}' (only CLAUDE_CODE_* and MAX_THINKING_TOKENS)" >&2 ;;
+    esac
+  done
+}
+
+host_of() {
+  local u="${1#*://}"
+  echo "${u%%/*}"
+}
+
+# ---------------------------------------------------------------- list
+cmd_list() {
+  shopt -s nullglob
+  local files=("$PROFILES_DIR"/*.env) f
+  if [ ${#files[@]} -eq 0 ]; then
+    echo "no profiles in $PROFILES_DIR (create one: xm init <name> --model ID)"
+    return 0
+  fi
+  for f in "${files[@]}"; do
+    (
+      name=$(basename "$f" .env)
+      if ! load_profile "$name" 2>/dev/null; then echo "$name  (unreadable profile)"; exit 0; fi
+      if [ -n "$P_URL" ]; then endpoint=$(host_of "$P_URL"); else endpoint="claude login"; fi
+      if [ -n "$P_TOKEN" ]; then key="key: set"
+      elif [ -z "$P_URL" ]; then key="key: n/a (uses login)"
+      else key="key: unset"; fi
+      line="$name  model=${XM_MODEL:-?}  endpoint=$endpoint  family=${XM_FAMILY:--}"
+      if [ "$XM_DEFAULT" = "1" ]; then line="$line  [default]"; fi
+      line="$line  $key"
+      if [ -n "$XM_NOTE" ]; then line="$line  note: $XM_NOTE"; fi
+      echo "$line"
+    )
+  done
+}
+
+# ---------------------------------------------------------------- ping
+cmd_ping() {
+  [ $# -ge 1 ] || die "usage: xm ping <profile>" 2
+  local name="$1" cli limit out err rc t0 t1 ms secs
+  load_profile "$name"
+  require_model "$name"
+  warn_if_open_perms "$name"
+  cli=$(resolve_cli)
+  apply_env "$name"
+  limit="${XM_PING_TIMEOUT:-180}"
+  # Fast pre-flight: the CLI retries a dead endpoint for minutes, so check it first.
+  # Any HTTP answer (even 404) counts as reachable; only transport failures stop here.
+  if [ -n "$P_URL" ] && command -v curl >/dev/null 2>&1; then
+    set +e; curl -s -m 5 -o /dev/null "$P_URL"; rc=$?; set -e
+    case "$rc" in
+      6|7|28|35|60)
+        echo "ping $name: failed"
+        echo "  model:   $XM_MODEL"
+        echo "  seconds: 0.0"
+        echo "  error:   cannot reach $(host_of "$P_URL") (curl exit $rc: 6 DNS, 7 connection refused, 28 no answer in 5s, 35/60 TLS)"
+        echo "  hint:    endpoint unreachable: check ANTHROPIC_BASE_URL and that the service is running"
+        return 1;;
+    esac
+  fi
+  out=$(mktemp); err=$(mktemp)
+  trap "rm -f '$out' '$err'" EXIT
+  t0=$(date +%s%N)
+  set +e
+  ( cd "${TMPDIR:-/tmp}" && timeout "$limit" "$cli" --model "$XM_MODEL" \
+      -p "Reply with exactly the word OK." --output-format json \
+      --max-turns 1 --tools "" --no-session-persistence \
+      </dev/null >"$out" 2>"$err" )
+  rc=$?
+  set -e
+  t1=$(date +%s%N)
+  ms=$(( (t1 - t0) / 1000000 ))
+  secs=$(printf '%d.%d' $((ms / 1000)) $((ms % 1000 / 100)))
+  XM_REDACT="${ANTHROPIC_AUTH_TOKEN:-}" python3 -I - "$name" "$XM_MODEL" "$secs" "$rc" "$limit" "$out" "$err" <<'PY'
+import json, os, sys
+name, model, secs, rc, limit, out_p, err_p = sys.argv[1:8]
+rc = int(rc)
+secret = os.environ.get("XM_REDACT", "")
+
+def clean(s, n=400):
+    s = (s or "").strip()
+    if secret:
+        s = s.replace(secret, "***")
+    s = " ".join(s.split())
+    return s if len(s) <= n else s[:n] + "..."
+
+def read(p):
+    try:
+        with open(p, errors="replace") as f:
+            return f.read()
+    except OSError:
+        return ""
+
+out, err = read(out_p), read(err_p)
+ok, text, status = False, "", ""
+if rc == 124:
+    text = "timeout after %ss (model too slow, or endpoint hanging)" % limit
+else:
+    try:
+        d = json.loads(out)
+    except ValueError:
+        d = None
+    if d is None:
+        text = clean(err) or clean(out) or "no JSON output (exit code %d)" % rc
+    else:
+        res = d.get("result")
+        res = res if isinstance(res, str) else ""
+        if d.get("is_error") or rc != 0:
+            text = clean(res) or clean(err) or "error (exit code %d)" % rc
+            if d.get("api_error_status") is not None:
+                status = str(d["api_error_status"])
+        else:
+            ok, text = True, clean(res) or "(empty reply)"
+
+print("ping %s: %s" % (name, "ok" if ok else "failed"))
+print("  model:   %s" % model)
+print("  seconds: %s" % secs)
+if ok:
+    print("  result:  %s" % text)
+    sys.exit(0)
+print("  error:   %s%s" % (text, (" (HTTP %s)" % status) if status else ""))
+low = (text + " " + status).lower()
+hint = ""
+if rc == 124:
+    hint = "model too slow; raise XM_PING_TIMEOUT or use a faster model"
+elif "401" in low or "unauthorized" in low or "invalid api key" in low or "authentication" in low:
+    hint = "key rejected: check ANTHROPIC_AUTH_TOKEN in the profile file"
+elif "oauth" in low or "log in" in low or "login" in low or "not logged in" in low:
+    hint = "no usable Claude login: sign in with the Claude CLI (/login) and retry"
+elif "404" in low or "not found" in low or "not_found" in low:
+    hint = "model not found: check XM_MODEL against the provider's model list"
+elif "refused" in low or "econnrefused" in low or "unable to connect" in low or "fetch failed" in low or "enotfound" in low:
+    hint = "endpoint unreachable: check ANTHROPIC_BASE_URL and that the service is running"
+if hint:
+    print("  hint:    %s" % hint)
+sys.exit(1)
+PY
+}
+
+# ---------------------------------------------------------------- run
+cmd_run() {
+  [ $# -ge 1 ] || die "usage: xm run <profile> [claude args...]" 2
+  local name="$1" cli
+  shift
+  load_profile "$name"
+  require_model "$name"
+  warn_if_open_perms "$name"
+  cli=$(resolve_cli)
+  apply_env "$name"
+  exec "$cli" --model "$XM_MODEL" "$@"
+}
+
+# ---------------------------------------------------------------- init
+# Print a value unquoted when it is plain, else single-quoted.
+qv() {
+  if [[ "$1" =~ ^[A-Za-z0-9._:/@%+=,~-]*$ ]]; then printf '%s' "$1"; else printf "'%s'" "$1"; fi
+}
+
+cmd_init() {
+  [ $# -ge 1 ] || die "usage: xm init <name> [--base-url URL] [--model ID] [--family F]" 2
+  local name="$1" file base_url="" model="" family=""
+  shift
+  valid_name "$name" || die "invalid profile name '$name' (letters, digits, . _ - only)" 2
+  while [ $# -gt 0 ]; do
+    case "$1" in
+      --base-url|--model|--family)
+        [ $# -ge 2 ] || die "$1 needs a value" 2
+        case "$2" in *"'"*|*$'\n'*) die "$1: value must not contain a quote or newline" 2;; esac
+        case "$1" in
+          --base-url) base_url="$2";;
+          --model) model="$2";;
+          --family) family="$2";;
+        esac
+        shift 2;;
+      *key*|*token*|*KEY*|*TOKEN*|ANTHROPIC_*)
+        die "keys are never taken as arguments: edit the profile file and paste the key after ANTHROPIC_AUTH_TOKEN=" 2;;
+      *) die "unknown option '$1' (allowed: --base-url, --model, --family)" 2;;
+    esac
+  done
+  file=$(profile_path "$name")
+  [ ! -e "$file" ] || die "profile '$name' already exists: $file (edit it, or remove it first)"
+  ( umask 077; mkdir -p "$PROFILES_DIR" "$STATE_DIR" )
+  chmod 700 "$XM_HOME" "$PROFILES_DIR" "$STATE_DIR"
+  (
+    umask 077
+    set -C
+    {
+      echo "# cross-model profile: $name"
+      echo "# Plain shell, read by 'xm'. Keep this file mode 600; never commit or paste it."
+      echo "# XM_MODEL is passed to the CLI as --model (required)."
+      echo "XM_MODEL=$(qv "$model")"
+      if [ -n "$family" ]; then echo "XM_FAMILY=$(qv "$family")"; else echo "# XM_FAMILY=claude   # e.g. claude, qwen: the model family, used to warn about same-family reviews"; fi
+      echo "# XM_DEFAULT=1       # make this the profile used when none is named"
+      echo "# XM_NOTE=\"one line shown by 'xm list'\""
+      echo
+      echo "# Endpoint: leave ANTHROPIC_BASE_URL out to use your own Claude login (no isolation)."
+      if [ -n "$base_url" ]; then echo "ANTHROPIC_BASE_URL=$(qv "$base_url")"; else echo "# ANTHROPIC_BASE_URL=https://provider.example/anthropic"; fi
+      echo "# Paste your key right after the = below, in this file only (never on a command line)."
+      echo "# Leave it empty for your own Claude login. Single-quote it if it has special characters."
+      echo "ANTHROPIC_AUTH_TOKEN="
+    } >"$file"
+  )
+  chmod 600 "$file"
+  echo "$file"
+  echo "Next: edit that file (paste the key after ANTHROPIC_AUTH_TOKEN=), then: xm ping $name"
+}
+
+case "${1:-}" in
+  ""|-h|--help|help) usage;;
+  list) shift; cmd_list "$@";;
+  ping) shift; cmd_ping "$@";;
+  run)  shift; cmd_run "$@";;
+  init) shift; cmd_init "$@";;
+  *) usage >&2; exit 2;;
+esac
